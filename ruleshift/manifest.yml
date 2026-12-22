@@ -1,0 +1,155 @@
+app:
+  id: ari:cloud:ecosystem::app/c7bd0adb-b62d-425a-ad4b-52235e487584
+  runtime:
+    name: nodejs22.x
+    memoryMB: 256
+    architecture: arm64
+
+modules:
+  jira:issuePanel:
+    - key: ruleshift-issue-panel
+      resource: panel
+      resolver:
+        function: resolver
+      render: native
+      title: RuleShift — credit policy what-if
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
+  jira:globalPage:
+    - key: ruleshift-command-center
+      resource: home
+      resolver:
+        function: resolver
+      render: native
+      title: RuleShift Command Center
+
+  rovo:agent:
+    - key: ruleshift-credit-policy-analyst
+      name: RuleShift Policy Analyst
+      description: Explains lending credit-policy changes using RuleShift's deterministic backtest.
+      prompt: resource:agent-prompts;agent-prompt.txt
+      conversationStarters:
+        - What is the impact of the credit policy change on this work item?
+        - Is there a safer version of this change that stays within risk appetite?
+        - Does this change collide with any other pending credit-policy change?
+        - What if we lowered the minimum CIBIL score to 680?
+      actions:
+        - simulate-rule-change
+        - check-collisions
+        - find-safer-alternative
+        - get-policy-context
+
+  action:
+    - key: simulate-rule-change
+      name: Simulate credit policy change
+      function: action-simulate
+      actionVerb: GET
+      description: Backtests a credit-policy change on 5,000 past loan applications - approval rate, loss rate, net contribution, fairness (AIR) and risk-appetite pass/fail. Use issueKey, or ruleId + newValue for a what-if.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: Key of the Jira work item holding the RuleShift change request, e.g. RS-12.
+        ruleId:
+          title: Rule ID
+          type: string
+          required: false
+          description: Optional. Credit policy rule ID for an ad-hoc what-if, e.g. KO-02 (minimum CIBIL), KO-03 (max FOIR), KO-05 (min income), CUT-01 (scorecard cut-off).
+        newValue:
+          title: New value
+          type: string
+          required: false
+          description: Optional. Proposed new threshold for ruleId, e.g. 680.
+    - key: check-collisions
+      name: Check collisions with pending changes
+      function: action-collisions
+      actionVerb: GET
+      description: Evaluates a credit-policy change together with every other pending change and reports compound breaches (safe alone, breach together), same-rule conflicts and the all-at-once effect.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: Key of the Jira work item holding the RuleShift change request.
+        ruleId:
+          title: Rule ID
+          type: string
+          required: false
+          description: Optional rule ID for an ad-hoc what-if.
+        newValue:
+          title: New value
+          type: string
+          required: false
+          description: Optional new threshold for the ad-hoc what-if.
+    - key: find-safer-alternative
+      name: Find safer alternative
+      function: action-alternative
+      actionVerb: GET
+      description: Sweeps every threshold between the current and requested value and returns the boldest value that stays within all risk-appetite limits (loss rate and fairness AIR).
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: Key of the Jira work item holding the RuleShift change request.
+        ruleId:
+          title: Rule ID
+          type: string
+          required: false
+          description: Optional rule ID for an ad-hoc what-if.
+        newValue:
+          title: New value
+          type: string
+          required: false
+          description: Optional requested threshold for the ad-hoc what-if.
+    - key: get-policy-context
+      name: Get credit policy context bundle
+      function: action-context
+      actionVerb: GET
+      description: Returns connected context in one payload - live Confluence credit policy and risk appetite (version, link, change log), all Jira change requests, and the full analysis for an issueKey.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: Optional key of a Jira work item to include its full analysis.
+
+  rovo:mcp:
+    - key: ruleshift-mcp
+      name: RuleShift credit policy tools
+      tools:
+        - simulate-rule-change
+        - check-collisions
+        - find-safer-alternative
+        - get-policy-context
+
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: action-simulate
+      handler: index.simulateRuleChange
+    - key: action-collisions
+      handler: index.checkCollisions
+    - key: action-alternative
+      handler: index.findSaferAlternative
+    - key: action-context
+      handler: index.getPolicyContext
+
+resources:
+  - key: agent-prompts
+    path: src/prompts
+  - key: panel
+    path: src/frontend/index.jsx
+  - key: home
+    path: src/frontend/home.jsx
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - storage:app
+    - read:page:confluence
+    - write:page:confluence
+    - read:space:confluence
