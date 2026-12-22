@@ -63,14 +63,18 @@ const App = () => {
   if (!data && !error) return <Spinner label="Loading RuleShift" />;
   if (!data) return <SectionMessage appearance="error" title="RuleShift error"><Text>{error}</Text></SectionMessage>;
 
-  const projectOptions = (data.projects || []).map((p) => ({ label: `${p.name} (${p.key})`, value: p.key }));
-  const selectedProject = project || projectOptions.find((o) => o.value === data.settings.projectKey) || null;
+  const typeBadge = { software: 'Software', business: 'Business', service_desk: 'JSM' };
+  const projectOptions = (data.projects || []).map((p) => ({
+    label: `${p.name} (${p.key})${typeBadge[p.projectTypeKey] ? ` · ${typeBadge[p.projectTypeKey]}` : ''}`,
+    value: p.key,
+  }));
+  const selectedProject = project || projectOptions.find((o) => o.value === data.settings.projectKey) || projectOptions[0] || null;
   const currencyOption = data.currencies.find((c) => c.value === data.settings.currency);
 
   const portfolioRows = data.rows.map((r) => ({
     key: r.issueKey,
     cells: [
-      { key: 'k', content: <Link href={`/browse/${r.issueKey}`}>{r.issueKey}</Link> },
+      { key: 'k', content: <Link href={`/browse/${r.issueKey}`} openNewTab>{r.issueKey}</Link> },
       { key: 's', content: r.summary },
       { key: 'c', content: `${r.ruleId}: ${r.fromValue} → ${r.newValue}` },
       { key: 'st', content: <Lozenge appearance={STATUS[r.status] || 'default'}>{r.status}</Lozenge> },
@@ -156,7 +160,7 @@ const App = () => {
                 </List>
                 <Inline space="space.150" shouldWrap>
                   {data.sampleResult.created.map((c) => (
-                    <Link key={c.key} href={`/browse/${c.key}`}>
+                    <Link key={c.key} href={`/browse/${c.key}`} openNewTab>
                       {c.key}
                     </Link>
                   ))}

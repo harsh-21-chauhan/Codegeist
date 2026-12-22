@@ -13,6 +13,7 @@ const safe = (fn) => async (req) => {
   try {
     return { ok: true, data: await fn(req) };
   } catch (e) {
+    if (e?.name === 'NEEDS_AUTHENTICATION_ERR') throw e;
     console.error('RuleShift resolver error', e);
     return { ok: false, error: e.message || String(e) };
   }

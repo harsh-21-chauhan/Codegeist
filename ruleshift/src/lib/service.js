@@ -280,29 +280,37 @@ export async function applyAlternative({ issueKey, value, accountId }) {
 
 /* ----------------------------- Decisions ------------------------------- */
 
+const esc = (s) =>
+  String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
 function memoStorage({ cr, analysis, decision, note, approverId }) {
   const s = analysis.simulation;
   const pct = (x) => `${(x * 100).toFixed(1)}%`;
   const rows = s.checks
-    .map((c) => `<tr><td>${c.id}</td><td>${c.label}</td><td>${c.display}</td><td>${c.operator} ${c.value}</td><td>${c.pass ? 'PASS' : 'FAIL'}</td></tr>`)
+    .map((c) => `<tr><td>${esc(c.id)}</td><td>${esc(c.label)}</td><td>${esc(c.display)}</td><td>${esc(c.operator)} ${esc(c.value)}</td><td>${c.pass ? 'PASS' : 'FAIL'}</td></tr>`)
     .join('');
   const coll = analysis.collisions.pairs.length
     ? analysis.collisions.pairs
-        .map((p) => `<tr><td>${p.issueKey}</td><td>${p.ruleId} → ${p.newValue}</td><td>${p.type}</td><td>${(p.combinedLossRate * 100).toFixed(2)}%</td></tr>`)
+        .map((p) => `<tr><td>${esc(p.issueKey)}</td><td>${esc(p.ruleId)} → ${esc(p.newValue)}</td><td>${esc(p.type)}</td><td>${(p.combinedLossRate * 100).toFixed(2)}%</td></tr>`)
         .join('')
     : '<tr><td colspan="4">No other pending changes.</td></tr>';
+  const userTag = approverId ? `<ac:link><ri:user ri:account-id="${esc(approverId)}" /></ac:link>` : 'Committee';
   return [
-    `<p><strong>Decision:</strong> ${decision} by <ac:link><ri:user ri:account-id="${approverId}" /></ac:link> on ${new Date().toISOString().slice(0, 10)}.</p>`,
-    `<p><strong>Change request:</strong> ${cr.issueKey} — ${cr.summary}</p>`,
-    `<p><strong>Change:</strong> ${cr.ruleId} (${analysis.change.rule.label}) ${analysis.change.rule.operator} ${analysis.change.fromValue} → ${cr.newValue}${
-      cr.requestedValue !== cr.newValue ? ` (originally requested ${cr.requestedValue}; reduced to the safest alternative)` : ''
+    `<p><strong>Decision:</strong> ${esc(decision)} by ${userTag} on ${new Date().toISOString().slice(0, 10)}.</p>`,
+    `<p><strong>Change request:</strong> ${esc(cr.issueKey)} — ${esc(cr.summary)}</p>`,
+    `<p><strong>Change:</strong> ${esc(cr.ruleId)} (${esc(analysis.change.rule.label)}) ${esc(analysis.change.rule.operator)} ${esc(analysis.change.fromValue)} → ${esc(cr.newValue)}${
+      cr.requestedValue !== cr.newValue ? ` (originally requested ${esc(cr.requestedValue)}; reduced to the safest alternative)` : ''
     }</p>`,
-    `<p><strong>Policy:</strong> ${analysis.policy.title} v${analysis.policy.version}. Backtest on ${analysis.portfolio.size.toLocaleString()} applications (${analysis.portfolio.window}).</p>`,
+    `<p><strong>Policy:</strong> ${esc(analysis.policy.title)} v${esc(analysis.policy.version)}. Backtest on ${analysis.portfolio.size.toLocaleString()} applications (${esc(analysis.portfolio.window)}).</p>`,
     '<h2>Backtest results</h2>',
     `<table><tbody><tr><th>Metric</th><th>Current policy</th><th>With change</th></tr>`,
     `<tr><td>Approval rate</td><td>${pct(s.baseline.approvalRate)}</td><td>${pct(s.proposed.approvalRate)}</td></tr>`,
     `<tr><td>Loss rate</td><td>${(s.baseline.lossRate * 100).toFixed(2)}%</td><td>${(s.proposed.lossRate * 100).toFixed(2)}%</td></tr>`,
-    `<tr><td>Net contribution</td><td>${s.baseline.money.net}</td><td>${s.proposed.money.net}</td></tr>`,
+    `<tr><td>Net contribution</td><td>${esc(s.baseline.money.net)}</td><td>${esc(s.proposed.money.net)}</td></tr>`,
     `<tr><td>Lowest adverse impact ratio</td><td>${s.baseline.minAir.value.toFixed(2)}</td><td>${s.proposed.minAir.value.toFixed(2)}</td></tr>`,
     `<tr><td>Swap-ins / swap-outs</td><td colspan="2">${s.swap.swapIn} / ${s.swap.swapOut}</td></tr>`,
     '</tbody></table>',
@@ -310,8 +318,8 @@ function memoStorage({ cr, analysis, decision, note, approverId }) {
     `<table><tbody><tr><th>Limit</th><th>Description</th><th>Result</th><th>Limit</th><th>Status</th></tr>${rows}</tbody></table>`,
     '<h2>Interaction with other pending changes</h2>',
     `<table><tbody><tr><th>Change request</th><th>Change</th><th>Collision</th><th>Combined loss rate</th></tr>${coll}</tbody></table>`,
-    `<h2>Rationale</h2><p>${cr.rationale || '—'}</p>`,
-    note ? `<h2>Committee note</h2><p>${note}</p>` : '',
+    `<h2>Rationale</h2><p>${esc(cr.rationale || '—')}</p>`,
+    note ? `<h2>Committee note</h2><p>${esc(note)}</p>` : '',
     '<p><em>All figures generated deterministically by the RuleShift Forge app (no AI-generated numbers).</em></p>',
   ].join('');
 }
@@ -404,15 +412,23 @@ export async function loadSampleScenario({ projectKey, accountId }) {
   try {
     const spaces = await atl.listSpaces();
     if (!spaces.length) throw new Error('No Confluence space found.');
-    const space = spaces[0];
-    const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    policyPage = await atl.createPage({
-      spaceId: space.id,
-      title: `${POLICY_TITLE} — ${stamp}`,
-      storage: policyToStorage(DEFAULT_POLICY, []),
-    });
-    await saveSettings({ policyPageId: policyPage.id, policySpaceId: space.id, projectKey });
-    log.push(`Published credit policy to Confluence space "${space.name}".`);
+    const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    let lastSpaceErr = null;
+    for (const space of spaces) {
+      try {
+        policyPage = await atl.createPage({
+          spaceId: space.id,
+          title: `${POLICY_TITLE} — ${stamp}`,
+          storage: policyToStorage(DEFAULT_POLICY, []),
+        });
+        await saveSettings({ policyPageId: policyPage.id, policySpaceId: space.id, projectKey });
+        log.push(`Published credit policy to Confluence space "${space.name}".`);
+        break;
+      } catch (spaceErr) {
+        lastSpaceErr = spaceErr;
+      }
+    }
+    if (!policyPage) throw lastSpaceErr || new Error('Could not create policy page in any Confluence space.');
   } catch (e) {
     console.warn('Confluence unavailable, falling back to built-in policy', e.message);
     await kvs.set('policy:builtin', { ...DEFAULT_POLICY, changelog: [], version: 1 });
@@ -422,15 +438,17 @@ export async function loadSampleScenario({ projectKey, accountId }) {
 
   // 2) Fresh scenario: start a new change-request index.
   await kvs.set('cr-index', []);
-  const issueType = await atl.pickIssueType(projectKey);
+  const candidateTypes = await atl.listCandidateIssueTypes(projectKey);
+  let usedTypeName = candidateTypes[0].name;
   const created = [];
   for (const demo of DEMO_CHANGES) {
     const rule = DEFAULT_POLICY.rules.find((r) => r.id === demo.ruleId);
-    const issue = await atl.createIssue(projectKey, issueType.id, demo.summary, [
+    const { issue, issueType } = await atl.createIssueWithFallback(projectKey, candidateTypes, demo.summary, [
       demo.rationale,
       `Proposed credit-policy change: ${demo.ruleId} (${rule.label}) ${rule.operator} ${rule.value} → ${demo.newValue}.`,
       'Open the RuleShift panel on this work item to see the backtest, risk-appetite checks, fairness screen and collisions with other pending changes.',
     ]);
+    usedTypeName = issueType.name;
     await saveChange({
       issueKey: issue.key,
       projectKey,
@@ -447,7 +465,7 @@ export async function loadSampleScenario({ projectKey, accountId }) {
     });
     created.push({ key: issue.key, summary: demo.summary });
   }
-  log.push(`Created ${created.length} change requests in ${projectKey} (issue type ${issueType.name}).`);
+  log.push(`Created ${created.length} change requests in ${projectKey} (issue type ${usedTypeName}).`);
   return { created, policyUrl: policyPage?.url || null, log };
 }
 

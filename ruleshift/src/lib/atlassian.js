@@ -1,56 +1,82 @@
 /**
  * Thin wrappers around Atlassian product REST APIs (Jira + Confluence).
  *
- * We call the APIs "as the app" (asApp) so judges never hit a consent screen,
- * and we perform explicit Jira permission checks for the user who triggered
- * the action before doing anything on their behalf.
+ * Interactive user actions run asUser() first (respecting native Jira and
+ * Confluence permissions and recording the real user as author/reporter),
+ * with safe asApp() fallbacks for background Rovo/MCP reads.
  */
 import api, { route } from '@forge/api';
 
 async function readJson(res, what) {
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`${what} failed (${res.status}): ${text.slice(0, 300)}`);
+    const err = new Error(`${what} failed (${res.status}): ${text.slice(0, 300)}`);
+    err.status = res.status;
+    throw err;
   }
   return text ? JSON.parse(text) : {};
+}
+
+async function requestJiraPreferUser(routeUrl, init) {
+  try {
+    const res = await api.asUser().requestJira(routeUrl, init);
+    if (res.status !== 401 && res.status !== 403) return res;
+  } catch (e) {
+    if (e?.name === 'NEEDS_AUTHENTICATION_ERR') throw e;
+  }
+  return api.asApp().requestJira(routeUrl, init);
+}
+
+async function requestConfluencePreferUser(routeUrl, init) {
+  try {
+    const res = await api.asUser().requestConfluence(routeUrl, init);
+    if (res.status !== 401 && res.status !== 403) return res;
+  } catch (e) {
+    if (e?.name === 'NEEDS_AUTHENTICATION_ERR') throw e;
+  }
+  return api.asApp().requestConfluence(routeUrl, init);
 }
 
 /* ----------------------------- Jira ------------------------------------ */
 
 export async function getIssue(issueKey) {
-  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary,project,status`);
+  const res = await requestJiraPreferUser(route`/rest/api/3/issue/${issueKey}?fields=summary,project,status`);
   return readJson(res, `Read issue ${issueKey}`);
 }
 
 export async function getProject(projectKey) {
-  const res = await api.asApp().requestJira(route`/rest/api/3/project/${projectKey}`);
+  const res = await requestJiraPreferUser(route`/rest/api/3/project/${projectKey}`);
   return readJson(res, `Read project ${projectKey}`);
 }
 
 export async function listProjects() {
-  const res = await api.asApp().requestJira(route`/rest/api/3/project/search?maxResults=50&orderBy=name`);
+  const res = await requestJiraPreferUser(route`/rest/api/3/project/search?maxResults=50&orderBy=name`);
   const data = await readJson(res, 'List projects');
-  return (data.values || []).map((p) => ({ key: p.key, name: p.name, id: p.id }));
+  const rank = { software: 0, business: 1, product_discovery: 2, service_desk: 3 };
+  return (data.values || [])
+    .slice()
+    .sort((a, b) => (rank[a.projectTypeKey] ?? 9) - (rank[b.projectTypeKey] ?? 9))
+    .map((p) => ({
+      key: p.key,
+      name: p.name,
+      id: p.id,
+      projectTypeKey: p.projectTypeKey,
+    }));
 }
 
 /**
- * Check that a user holds a project permission (e.g. CREATE_ISSUES,
- * BROWSE_PROJECTS) using Jira's bulk permission API.
+ * Check that the invoking user holds a project permission (e.g. CREATE_ISSUES,
+ * EDIT_ISSUES) using /rest/api/3/mypermissions (works for any Jira user, unlike
+ * /rest/api/3/permissions/check which is restricted to Jira admins & Connect).
  */
 export async function userHasProjectPermission(accountId, projectKey, permission) {
   if (!accountId) return false;
-  const project = await getProject(projectKey);
-  const res = await api.asApp().requestJira(route`/rest/api/3/permissions/check`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      accountId,
-      projectPermissions: [{ permissions: [permission], projects: [Number(project.id)] }],
-    }),
-  });
+  const res = await api.asUser().requestJira(
+    route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=${permission}`,
+    { headers: { Accept: 'application/json' } },
+  );
   const data = await readJson(res, 'Permission check');
-  const entry = (data.projectPermissions || []).find((p) => p.permission === permission);
-  return Boolean(entry && (entry.projects || []).map(String).includes(String(project.id)));
+  return Boolean(data?.permissions?.[permission]?.havePermission);
 }
 
 export async function assertProjectPermission(accountId, projectKey, permission) {
@@ -58,17 +84,22 @@ export async function assertProjectPermission(accountId, projectKey, permission)
   if (!ok) throw new Error(`You need the ${permission} permission in project ${projectKey} to do this.`);
 }
 
-/** Pick an issue type that exists in the project (prefer Task/Story). */
-export async function pickIssueType(projectKey) {
-  const res = await api.asApp().requestJira(route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes?maxResults=50`);
+/** Return non-subtask issue types ordered by best fit for change requests. */
+export async function listCandidateIssueTypes(projectKey) {
+  const res = await requestJiraPreferUser(route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes?maxResults=50`);
   const data = await readJson(res, 'Read issue types');
   const types = (data.issueTypes || data.values || []).filter((t) => !t.subtask);
-  const preferred = ['Task', 'Story', 'Change', 'Request', 'Bug'];
-  for (const name of preferred) {
-    const t = types.find((x) => x.name === name);
-    if (t) return t;
-  }
   if (!types.length) throw new Error(`No usable issue type found in ${projectKey}.`);
+  const preferred = ['Task', 'Story', 'Change', 'General request', 'Request', 'Submit a request or incident', 'Bug'];
+  const score = (name) => {
+    const idx = preferred.findIndex((p) => p.toLowerCase() === String(name).toLowerCase());
+    return idx === -1 ? 99 : idx;
+  };
+  return types.slice().sort((a, b) => score(a.name) - score(b.name));
+}
+
+export async function pickIssueType(projectKey) {
+  const types = await listCandidateIssueTypes(projectKey);
   return types[0];
 }
 
@@ -79,7 +110,7 @@ const adfParagraphs = (paragraphs) => ({
 });
 
 export async function createIssue(projectKey, issueTypeId, summary, paragraphs) {
-  const res = await api.asApp().requestJira(route`/rest/api/3/issue`, {
+  const res = await requestJiraPreferUser(route`/rest/api/3/issue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
@@ -94,8 +125,26 @@ export async function createIssue(projectKey, issueTypeId, summary, paragraphs) 
   return readJson(res, 'Create issue');
 }
 
+/**
+ * Try creating an issue across candidate issue types in case the first type
+ * in a JSM or customized project has mandatory custom fields.
+ */
+export async function createIssueWithFallback(projectKey, candidateTypes, summary, paragraphs) {
+  let lastErr = null;
+  for (const t of candidateTypes) {
+    try {
+      const created = await createIssue(projectKey, t.id, summary, paragraphs);
+      return { issue: created, issueType: t };
+    } catch (e) {
+      lastErr = e;
+      if (e?.status && e.status !== 400) throw e;
+    }
+  }
+  throw lastErr || new Error(`Could not create work item in ${projectKey}.`);
+}
+
 export async function addComment(issueKey, paragraphs) {
-  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+  const res = await requestJiraPreferUser(route`/rest/api/3/issue/${issueKey}/comment`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ body: adfParagraphs(paragraphs) }),
@@ -106,7 +155,7 @@ export async function addComment(issueKey, paragraphs) {
 /* --------------------------- Confluence -------------------------------- */
 
 export async function listSpaces() {
-  const res = await api.asApp().requestConfluence(route`/wiki/api/v2/spaces?type=global&status=current&limit=25`);
+  const res = await requestConfluencePreferUser(route`/wiki/api/v2/spaces?type=global&status=current&limit=25`);
   const data = await readJson(res, 'List Confluence spaces');
   return (data.results || []).map((s) => ({ id: s.id, key: s.key, name: s.name }));
 }
@@ -121,7 +170,7 @@ const pageUrl = (data) => {
 export async function createPage({ spaceId, title, storage, parentId }) {
   const body = { spaceId, status: 'current', title, body: { representation: 'storage', value: storage } };
   if (parentId) body.parentId = parentId;
-  const res = await api.asApp().requestConfluence(route`/wiki/api/v2/pages`, {
+  const res = await requestConfluencePreferUser(route`/wiki/api/v2/pages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(body),
@@ -131,7 +180,7 @@ export async function createPage({ spaceId, title, storage, parentId }) {
 }
 
 export async function getPage(pageId) {
-  const res = await api.asApp().requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=storage`);
+  const res = await requestConfluencePreferUser(route`/wiki/api/v2/pages/${pageId}?body-format=storage`);
   const data = await readJson(res, 'Read Confluence page');
   return {
     id: data.id,
@@ -144,7 +193,7 @@ export async function getPage(pageId) {
 }
 
 export async function updatePage({ pageId, title, storage, version, message }) {
-  const res = await api.asApp().requestConfluence(route`/wiki/api/v2/pages/${pageId}`, {
+  const res = await requestConfluencePreferUser(route`/wiki/api/v2/pages/${pageId}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
